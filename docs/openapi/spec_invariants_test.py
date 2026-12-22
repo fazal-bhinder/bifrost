@@ -962,6 +962,47 @@ def test_injected_tools_contract_matches_config_schema():
 
 
 
+def test_forward_headers_items_match_config_schema():
+    """config.schema.json is the contract for network_config.forward_headers entries, and its
+    refused-name pattern is the Go list forwardRefusedHeaders (core/schemas/headers.go) written
+    case-insensitively, and its refused-prefix pattern is forwardRefusedPrefixes. The YAML source and every bundled NetworkConfig must carry the same items
+    schema, or a client built from the spec sends entries the gateway refuses."""
+    defs = json.loads((REPO_ROOT / "transports" / "config.schema.json").read_text(encoding="utf-8"))["$defs"]
+    want = defs["network_config"]["properties"]["forward_headers"]["items"]
+    problems = []
+    if defs["network_config_without_base_url"]["properties"]["forward_headers"]["items"] != want:
+        problems.append("config.schema.json: the two network_config definitions differ")
+
+    go_src = (REPO_ROOT / "core" / "schemas" / "headers.go").read_text(encoding="utf-8")
+    block = re.search(r"var forwardRefusedHeaders = map\[string\]struct\{\}\{(.*?)\n\}", go_src, re.S)
+    go_names = sorted(re.findall(r'"([^"]+)":', block.group(1))) if block else []
+    refused = next((a["pattern"] for a in want["not"]["anyOf"] if a["pattern"].endswith(")$")), "")
+    schema_names = sorted(
+        re.sub(r"\[(.)(.)\]", lambda m: m.group(1), alt) for alt in refused[len("^(?:"):-len(")$")].split("|")
+    )
+    if not go_names or schema_names != go_names:
+        problems.append(f"refused-name pattern {schema_names} != forwardRefusedHeaders {go_names}")
+
+    prefix_block = re.search(r"var forwardRefusedPrefixes = \[\]string\{(.*?)\}", go_src)
+    go_prefixes = sorted(re.findall(r'"([^"]+)"', prefix_block.group(1))) if prefix_block else []
+    prefixes = next((a["pattern"] for a in want["not"]["anyOf"] if not a["pattern"].endswith(")$")), "")
+    schema_prefixes = sorted(
+        re.sub(r"\[(.)(.)\]", lambda m: m.group(1), alt) for alt in prefixes[len("^(?:"):-len(")")].split("|")
+    )
+    if not go_prefixes or schema_prefixes != go_prefixes:
+        problems.append(f"refused-prefix pattern {schema_prefixes} != forwardRefusedPrefixes {go_prefixes}")
+
+    source = yaml.safe_load((HERE / "schemas" / "management" / "providers.yaml").read_text(encoding="utf-8"))
+    if source["NetworkConfig"]["properties"]["forward_headers"]["items"] != want:
+        problems.append("schemas/management/providers.yaml: forward_headers items differ")
+    for bundle_name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / bundle_name).read_text(encoding="utf-8"))
+        got = bundle["components"]["schemas"]["NetworkConfig"]["properties"]["forward_headers"]["items"]
+        if got != want:
+            problems.append(f"{bundle_name}: forward_headers items differ; run bundle.py")
+    assert not problems, "forward_headers items drift:\n    " + "\n    ".join(problems)
+
+
 def test_oauth_key_config_contract_matches_server_validation():
     """OAuthKeyConfig.Validate (core/schemas/account.go) requires client_id and client_secret
     for client_credentials and private_key, issuer and audience for jwt_bearer, and
@@ -1436,6 +1477,7 @@ check("warp unconfigured response satisfies its own schema", test_warp_unconfigu
 check("warp config input models its enabled-state contract", test_warp_config_input_models_the_enabled_contract)
 check("every operation declares its own security", test_every_operation_declares_security)
 check("injected_tools schemas match config.schema.json", test_injected_tools_contract_matches_config_schema)
+check("forward_headers items match config.schema.json and forwardRefusedHeaders", test_forward_headers_items_match_config_schema)
 check("oauth_key_config grant rules match server validation", test_oauth_key_config_contract_matches_server_validation)
 check("mcp client_credentials rules match server validation", test_mcp_client_credentials_contract_matches_server_validation)
 check("aws_sigv4 rules match server validation", test_aws_sigv4_contract_matches_server_validation)
