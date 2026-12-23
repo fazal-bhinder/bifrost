@@ -111,7 +111,7 @@ func TestPoolGetAndReturn(t *testing.T) {
 	conn2, err := pool.Get(key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn2)
-	assert.Same(t, conn, conn2)
+	assert.Same(t, conn.conn, conn2.conn, "the same socket is reused under a checkout of its own")
 	pool.Return(conn2)
 }
 
@@ -430,6 +430,99 @@ func TestPoolGetFreshNeverBorrowsAndRestoresCapacity(t *testing.T) {
 
 	again, err := pool.Get(key, nil, nil)
 	require.NoError(t, err)
-	assert.Same(t, seeded, again, "without a fresh checkout the seeded idle connection is reused")
+	assert.Same(t, seeded.conn, again.conn, "without a fresh checkout the seeded idle socket is reused")
 	pool.Discard(again)
+}
+
+// TestPoolReleasesAConnectionOnce pins that a checked-out connection gives back its capacity slot
+// exactly once, whichever release path runs first and however many run: Discard after Discard,
+// Return after Discard and Discard after Return leave the in-flight count at zero, never below,
+// so a double release on an error path cannot grow the pool past its limit.
+func TestPoolReleasesAConnectionOnce(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	for _, tc := range []struct {
+		name    string
+		release func(pool *Pool, c *UpstreamConn)
+	}{
+		{"discard twice", func(pool *Pool, c *UpstreamConn) { pool.Discard(c); pool.Discard(c) }},
+		{"discard then return", func(pool *Pool, c *UpstreamConn) { pool.Discard(c); pool.Return(c) }},
+		{"return fresh then discard", func(pool *Pool, c *UpstreamConn) { pool.Return(c); pool.Discard(c) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 2, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+			defer pool.Close()
+			conn, err := pool.GetFresh(key, nil, nil)
+			require.NoError(t, err)
+			tc.release(pool, conn)
+			pool.mu.Lock()
+			inFlight := pool.inFlight
+			pool.mu.Unlock()
+			assert.Equal(t, 0, inFlight, "the slot is released once")
+		})
+	}
+}
+
+// TestPoolScopesReleaseToACheckout pins that a release belongs to one checkout of a connection:
+// a closed checkout still gives its slot back, a stale release of an earlier checkout of the same
+// socket neither closes the socket nor frees the later checkout's slot, and each checkout of a
+// re-borrowed socket releases exactly once.
+func TestPoolScopesReleaseToACheckout(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	newPool := func(t *testing.T) *Pool {
+		pool := NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 2, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	counts := func(pool *Pool) (inFlight, idle int) {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.inFlight, len(pool.idle[key])
+	}
+
+	t.Run("a closed checkout returned gives its slot back", func(t *testing.T) {
+		pool := newPool(t)
+		conn, err := pool.Get(key, nil, nil)
+		require.NoError(t, err)
+		conn.Close()
+		pool.Return(conn)
+		inFlight, idle := counts(pool)
+		assert.Equal(t, 0, inFlight, "a closed checkout still releases its slot")
+		assert.Equal(t, 0, idle, "a closed connection is never idled")
+	})
+
+	t.Run("a stale discard of an earlier checkout leaves the re-borrowed socket alone", func(t *testing.T) {
+		pool := newPool(t)
+		first, err := pool.Get(key, nil, nil)
+		require.NoError(t, err)
+		pool.Return(first)
+		second, err := pool.Get(key, nil, nil)
+		require.NoError(t, err)
+		pool.Discard(first)
+		assert.False(t, second.IsClosed(), "a stale discard must not close the socket another checkout holds")
+		inFlight, _ := counts(pool)
+		assert.Equal(t, 1, inFlight, "a stale discard must not free the later checkout's slot")
+		pool.Return(second)
+		inFlight, idle := counts(pool)
+		assert.Equal(t, 0, inFlight)
+		assert.Equal(t, 1, idle, "the socket is idle again")
+	})
+
+	t.Run("each checkout of a re-borrowed socket releases once", func(t *testing.T) {
+		pool := newPool(t)
+		first, err := pool.Get(key, nil, nil)
+		require.NoError(t, err)
+		pool.Return(first)
+		second, err := pool.Get(key, nil, nil)
+		require.NoError(t, err)
+		pool.Return(second)
+		pool.Return(second)
+		pool.Discard(second)
+		inFlight, idle := counts(pool)
+		assert.Equal(t, 0, inFlight, "the second checkout released once")
+		assert.Equal(t, 1, idle, "a later release of a returned checkout does not close the idle socket")
+	})
 }
